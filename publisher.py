@@ -33,6 +33,66 @@ def read_stage(get,t):
             check(row['mode']=='100644' and 0<row['size']<=4000000,'file mode')
             result[row['path']]=base64.b64decode(get('/git/blobs/'+row['sha'])['content'])
     return result
+def persist(path,fields):
+    # Exclusive creation makes a second attempt on this runner fail before POST.
+    with path.open('x',encoding='ascii') as handle:
+        json.dump(fields,handle,sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+def checked_path(ident,url):
+    check(type(ident)==str and re.fullmatch('[a-zA-Z0-9_-]{1,128}',ident),'deployment ID')
+    path='/pages/deployments/'+ident
+    expected='https://api.github.com/repos/'+REPO+path
+    # The creation example includes /status. Poll only the canonical GET route.
+    check(url in (expected,expected+'/status'),'status URL')
+    return path
+
+def submit_once(folder,run,t,y,v,oidc,api_call):
+    binding=[run,t,y,v]
+    persist(folder/'intent.json',binding)
+    print('PILOT_INTENT',run,t,y,flush=True)
+    response=send_once(y,y,t,oidc,api_call)
+    raw=response['id']
+    check(type(raw)==str or (type(raw)==int and raw>0),'deployment ID type')
+    ident=str(raw)
+    check(re.fullmatch('[a-zA-Z0-9_-]{1,128}',ident),'deployment ID')
+    # Keep the ID even when the response URL is missing or unexpected.
+    persist(folder/'id.json',[binding,ident])
+    print('PILOT_ID',run,y,ident,flush=True)
+    url=response['status_url']
+    checked_path(ident,url)
+    persist(folder/'accepted.json',[binding,ident,url])
+    print('PILOT_ACCEPTED',run,y,ident,flush=True)
+    print('PILOT_STATUS_URL',run,url,flush=True)
+    # B loses the notification after persistence. No response reaches the poller.
+    return None if v=='B' else ident
+
+def reconcile(folder,run,t,y,v,notice,read,deadline):
+    # This path only reads the journal and performs GET requests.
+    binding=[run,t,y,v]
+    check(json.loads((folder/'intent.json').read_bytes())==binding,'intent mismatch')
+    saved,ident,url=json.loads((folder/'accepted.json').read_bytes())
+    check(saved==binding and json.loads((folder/'id.json').read_bytes())==[binding,ident],
+          'receipt mismatch')
+    path=checked_path(ident,url)
+    if v=='B':
+        check(notice is None,'unexpected notification')
+        print('PILOT_RECOVERED',run,y,ident,flush=True)
+    else:
+        check(notice==ident,'notification mismatch')
+    while time.monotonic()<deadline:
+        status=read(path)['status']
+        left=deadline-time.monotonic()
+        check(left>0,'status timeout')
+        if status=='succeed':
+            print('PILOT_FINISHED',ident,flush=True)
+            return
+        check(status in ('deployment_queued','deployment_in_progress','queued','in_progress',
+                         'pending','updating','syncing','waiting','building'),'terminal status')
+        time.sleep(min(5,left))
+    raise ValueError('status timeout')
+
 def invoke(mode):
     policy()
     if mode=='checks':
@@ -86,25 +146,12 @@ def invoke(mode):
     check(len(current)==1,'grant changed')
     validate_status(current,key,time.time())
     fresh()
-    print('PILOT_INTENT',run,t,y,flush=True)
-    result=send_once(y,y,t,oidc,get)
+    folder=Path(env['RUNNER_TEMP'])/f'pilot-{run}-{k}'
+    folder.mkdir(mode=0o700,exist_ok=False)
+    deadline=time.monotonic()+600
+    notice=submit_once(folder,run,t,y,v,oidc,get)
     del oidc
-    deployment=str(result['id'])
-    check(re.fullmatch('[a-zA-Z0-9_-]+',deployment),'deployment ID')
-    path='/pages/deployments/'+deployment
-    check(result['status_url']=='https://api.github.com/repos/'+REPO+path,'status URL')
-    # This durable record precedes notification. B discards the original response.
-    print('PILOT_ACCEPTED',run,y,deployment,flush=True)
-    if v=='B':
-        del result
-    for _ in range(120):
-        status=get(path)['status']
-        if status=='succeed':
-            print('PILOT_FINISHED',deployment,flush=True)
-            return
-        check(status in ('deployment_queued','deployment_in_progress','queued','in_progress','pending','updating','syncing','waiting','building'),'terminal status')
-        time.sleep(5)
-    raise ValueError('timeout')
+    reconcile(folder,run,t,y,v,notice,lambda path:get(path),deadline)
 if __name__=='__main__':
     import sys
     try:
